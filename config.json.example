@@ -1,0 +1,28 @@
+{
+  "server": {
+    "addr": ":8080"
+  },
+  "store": {
+    "type": "postgres",
+    "dsn": "postgres://${DB_USER:-teamknow}:${DB_PASSWORD:-teamknow123}@postgres:5432/${DB_NAME:-teamknow}?sslmode=disable"
+  },
+  "retrievers": [
+    {
+      "type": "keyword",
+      "enabled": true
+    },
+    {
+      "type": "fts",
+      "enabled": true
+    },
+    {
+      "type": "vector",
+      "enabled": true,
+      "embedder": {
+        "type": "huggingface",
+        "model": "BAAI/bge-m3",
+        "api_key": "YOUR_HUGGINGFACE_API_KEY"
+      }
+    }
+  ]
+}

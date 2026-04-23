@@ -1,0 +1,36 @@
+# Build outputs
+*.exe
+*.exe~
+team-know
+coverage.out
+coverage.html
+dist/
+
+# Data
+data/
+data-local/
+
+# Config with secrets
+config.json
+config-local.json
+config.pg.json
+.env
+.env.local
+
+# Dependencies
+web/node_modules/
+web/dist/
+
+# IDE / personal settings
+.idea/
+.vscode/
+.cursor/
+.claude/
+.ai/
+
+# Design files
+*.excalidraw
+
+# OS
+.DS_Store
+Thumbs.db

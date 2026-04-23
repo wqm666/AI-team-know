@@ -1,0 +1,11 @@
+web/
+data/
+data-local/
+*.exe
+*.exe~
+.git/
+.claude/
+.ai/
+.env
+.env.local
+*.excalidraw
