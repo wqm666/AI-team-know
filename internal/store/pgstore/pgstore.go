@@ -9,10 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	_ "github.com/lib/pq"
-	"github.com/wqm666/AI-team-know/internal/logger"
-	"github.com/wqm666/AI-team-know/internal/model"
-	"github.com/wqm666/AI-team-know/internal/store"
+	"github.com/team/team-know/internal/logger"
+	"github.com/team/team-know/internal/model"
+	"github.com/team/team-know/internal/store"
 )
 
 type PgStore struct {
@@ -22,7 +23,32 @@ type PgStore struct {
 	}
 }
 
-func New(dsn string) (*PgStore, error) {
+const maxPatternContentLen = 50000
+
+type Options struct {
+	EmbeddingDimensions int
+	MaxOpenConns        int
+	MaxIdleConns        int
+}
+
+func New(dsn string, opts ...Options) (*PgStore, error) {
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	dims := opt.EmbeddingDimensions
+	if dims <= 0 {
+		dims = defaultEmbeddingDimensions
+	}
+	maxOpen := opt.MaxOpenConns
+	if maxOpen <= 0 {
+		maxOpen = 20
+	}
+	maxIdle := opt.MaxIdleConns
+	if maxIdle <= 0 {
+		maxIdle = 5
+	}
+
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open pg: %w", err)
@@ -30,16 +56,16 @@ func New(dsn string) (*PgStore, error) {
 	if err := db.Ping(); err != nil {
 		return nil, fmt.Errorf("ping pg: %w", err)
 	}
-	db.SetMaxOpenConns(20)
-	db.SetMaxIdleConns(5)
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(5 * time.Minute)
 	db.SetConnMaxIdleTime(30 * time.Second)
 
-	if _, err := db.Exec(schemaSQL); err != nil {
+	if _, err := db.Exec(schemaSQL(dims)); err != nil {
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 
-	logger.Info("pgstore", "store initialized", "driver", "postgres")
+	logger.Info("pgstore", "store initialized", "driver", "postgres", "embedding_dims", dims, "max_open", maxOpen, "max_idle", maxIdle)
 	return &PgStore{db: db}, nil
 }
 
@@ -100,6 +126,9 @@ func (s *PgStore) ListRepos(domain string) ([]*model.Repo, error) {
 		}
 		repo.Layers.Knowledge = kl
 		repos = append(repos, repo)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate repos: %w", err)
 	}
 	return repos, nil
 }
@@ -162,6 +191,10 @@ func (s *PgStore) SaveRepo(repo *model.Repo) error {
 			if len(p.Files) > 0 {
 				content += "\n\n## 代码文件\n"
 				for name, code := range p.Files {
+					if len(content)+len(code) > maxPatternContentLen {
+						content += "\n### " + name + "\n*(truncated: file too large)*\n"
+						continue
+					}
 					content += "\n### " + name + "\n```\n" + code + "\n```\n"
 				}
 			}
@@ -234,8 +267,111 @@ func (s *PgStore) DeleteKnowledgeItem(repoURL, itemID string) error {
 	if err != nil {
 		return fmt.Errorf("delete knowledge item: %w", err)
 	}
-	n, _ := result.RowsAffected()
+	n, err := result.RowsAffected()
+	if err != nil {
+		logger.Warn("pgstore", "failed to get rows affected", "op", "delete", "repo", repoURL, "id", itemID, "err", err)
+	}
 	logger.Info("pgstore", "knowledge item deleted", "repo", repoURL, "id", itemID, "affected", n)
+	return nil
+}
+
+func (s *PgStore) ListKnowledgeByStatus(status string, limit, offset int) ([]model.KnowledgeItem, int, error) {
+	var total int
+	if status != "" {
+		err := s.db.QueryRow(`SELECT COUNT(*) FROM knowledge WHERE status = $1`, status).Scan(&total)
+		if err != nil {
+			return nil, 0, fmt.Errorf("count knowledge: %w", err)
+		}
+	} else {
+		err := s.db.QueryRow(`SELECT COUNT(*) FROM knowledge`).Scan(&total)
+		if err != nil {
+			return nil, 0, fmt.Errorf("count knowledge: %w", err)
+		}
+	}
+
+	var rows *sql.Rows
+	var err error
+	if status != "" {
+		rows, err = s.db.Query(`
+			SELECT id, repo_url, type, title, content, tags, status, hit_count, useful_count, created_at
+			FROM knowledge WHERE status = $1
+			ORDER BY created_at DESC
+			LIMIT $2 OFFSET $3`, status, limit, offset)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT id, repo_url, type, title, content, tags, status, hit_count, useful_count, created_at
+			FROM knowledge
+			ORDER BY created_at DESC
+			LIMIT $1 OFFSET $2`, limit, offset)
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("list knowledge: %w", err)
+	}
+	defer rows.Close()
+
+	var items []model.KnowledgeItem
+	for rows.Next() {
+		var item model.KnowledgeItem
+		var repoURL string
+		var tags []byte
+		if err := rows.Scan(&item.ID, &repoURL, &item.Type, &item.Title, &item.Content, &tags, &item.Status, &item.HitCount, &item.UsefulCount, &item.CreatedAt); err != nil {
+			logger.Warn("pgstore", "failed to scan knowledge item", "err", err)
+			continue
+		}
+		item.Tags = parsePgArray(tags)
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate knowledge: %w", err)
+	}
+	return items, total, nil
+}
+
+func (s *PgStore) UpdateKnowledgeStatus(itemID, status, reviewedBy string) error {
+	result, err := s.db.Exec(`UPDATE knowledge SET status = $1, updated_at = NOW() WHERE id = $2`, status, itemID)
+	if err != nil {
+		return fmt.Errorf("update knowledge status for %s: %w", itemID, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		logger.Warn("pgstore", "failed to get rows affected", "op", "update_status", "id", itemID, "err", err)
+	}
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	logger.Info("pgstore", "knowledge status updated", "id", itemID, "status", status, "by", reviewedBy)
+	return nil
+}
+
+func (s *PgStore) UpdateKnowledgeItem(item *model.KnowledgeItem) error {
+	result, err := s.db.Exec(`
+		UPDATE knowledge SET title = $1, content = $2, tags = $3, status = $4, updated_at = NOW()
+		WHERE id = $5`,
+		item.Title, item.Content, pgArray(item.Tags), item.Status, item.ID)
+	if err != nil {
+		return fmt.Errorf("update knowledge item %s: %w", item.ID, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		logger.Warn("pgstore", "failed to get rows affected", "op", "update_item", "id", item.ID, "err", err)
+	}
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	logger.Info("pgstore", "knowledge item updated", "id", item.ID)
+	return nil
+}
+
+func (s *PgStore) DeleteKnowledgeItemByID(itemID string) error {
+	result, err := s.db.Exec(`DELETE FROM knowledge WHERE id = $1`, itemID)
+	if err != nil {
+		return fmt.Errorf("delete knowledge item: %w", err)
+	}
+	n, _ := result.RowsAffected()
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	logger.Info("pgstore", "knowledge item deleted by id", "id", itemID)
 	return nil
 }
 
@@ -249,7 +385,7 @@ func (s *PgStore) DeleteRepo(repoURL string) error {
 		return fmt.Errorf("delete repo knowledge: %w", err)
 	}
 	logger.Info("pgstore", "repo deleted", "url", repoURL)
-	return err
+	return nil
 }
 
 // --- Global layers ---
@@ -273,7 +409,12 @@ func (s *PgStore) SaveDomain(domain string, layers *model.Layers) error {
 }
 
 func (s *PgStore) ListDomains() ([]string, error) {
-	rows, err := s.db.Query(`SELECT DISTINCT domain FROM repos WHERE domain != '' ORDER BY domain`)
+	rows, err := s.db.Query(`
+		SELECT DISTINCT d FROM (
+			SELECT domain AS d FROM repos WHERE domain != '' AND url NOT LIKE '__domain__:%'
+			UNION
+			SELECT REPLACE(url, '__domain__:', '') AS d FROM repos WHERE url LIKE '__domain__:%'
+		) sub ORDER BY d`)
 	if err != nil {
 		return nil, fmt.Errorf("list domains: %w", err)
 	}
@@ -288,7 +429,30 @@ func (s *PgStore) ListDomains() ([]string, error) {
 		}
 		domains = append(domains, d)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate domains: %w", err)
+	}
 	return domains, nil
+}
+
+func (s *PgStore) UpdateRepoDomain(repoURL, domain string) error {
+	result, err := s.db.Exec(`UPDATE repos SET domain = $1, updated_at = NOW() WHERE url = $2`, domain, repoURL)
+	if err != nil {
+		return fmt.Errorf("update repo domain: %w", err)
+	}
+	n, _ := result.RowsAffected()
+	if n == 0 {
+		return store.ErrNotFound
+	}
+	if _, err := s.db.Exec(`UPDATE knowledge SET domain = $1 WHERE repo_url = $2 AND scope = 'repo'`, domain, repoURL); err != nil {
+		logger.Warn("pgstore", "failed to update knowledge domain", "repo", repoURL, "err", err)
+	}
+	logger.Info("pgstore", "repo domain updated", "repo", repoURL, "domain", domain)
+	return nil
+}
+
+func (s *PgStore) CreateDomain(domain string) error {
+	return s.SaveDomain(domain, &model.Layers{})
 }
 
 // --- Knowledge helpers ---
@@ -297,7 +461,7 @@ func (s *PgStore) saveKnowledgeItems(repoURL, domain, scope string, items []mode
 	var savedIDs []string
 	for _, item := range items {
 		if item.ID == "" {
-			item.ID = fmt.Sprintf("auto-%d", time.Now().UnixNano())
+			item.ID = "auto-" + uuid.New().String()[:8]
 		}
 
 		_, err := s.db.Exec(`
@@ -372,6 +536,9 @@ func (s *PgStore) getKnowledgeLayer(repoURL string) (model.KnowledgeLayer, error
 		}
 		item.Tags = parsePgArray(tags)
 		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return model.KnowledgeLayer{}, fmt.Errorf("iterate knowledge layer: %w", err)
 	}
 	return model.KnowledgeLayer{Items: items, UpdatedAt: time.Now()}, nil
 }
@@ -461,13 +628,13 @@ func scanRepo(row *sql.Row) (*model.Repo, error) {
 		repo.Layers.Rules.UpdatedAt = rulesUpdated.Time
 	}
 	if err := json.Unmarshal(patternsJSON, &repo.Layers.Patterns.Items); err != nil {
-		logger.Warn("pgstore", "failed to unmarshal patterns", "repo", repo.URL, "err", err)
+		return nil, fmt.Errorf("unmarshal patterns for %s: %w", repo.URL, err)
 	}
 	if patternsUpdated.Valid {
 		repo.Layers.Patterns.UpdatedAt = patternsUpdated.Time
 	}
 	if err := json.Unmarshal(specsJSON, &repo.Layers.Specs.Items); err != nil {
-		logger.Warn("pgstore", "failed to unmarshal specs", "repo", repo.URL, "err", err)
+		return nil, fmt.Errorf("unmarshal specs for %s: %w", repo.URL, err)
 	}
 	if specsUpdated.Valid {
 		repo.Layers.Specs.UpdatedAt = specsUpdated.Time
@@ -496,13 +663,13 @@ func scanRepoRows(rows *sql.Rows) (*model.Repo, error) {
 		repo.Layers.Rules.UpdatedAt = rulesUpdated.Time
 	}
 	if err := json.Unmarshal(patternsJSON, &repo.Layers.Patterns.Items); err != nil {
-		logger.Warn("pgstore", "failed to unmarshal patterns", "repo", repo.URL, "err", err)
+		return nil, fmt.Errorf("unmarshal patterns for %s: %w", repo.URL, err)
 	}
 	if patternsUpdated.Valid {
 		repo.Layers.Patterns.UpdatedAt = patternsUpdated.Time
 	}
 	if err := json.Unmarshal(specsJSON, &repo.Layers.Specs.Items); err != nil {
-		logger.Warn("pgstore", "failed to unmarshal specs", "repo", repo.URL, "err", err)
+		return nil, fmt.Errorf("unmarshal specs for %s: %w", repo.URL, err)
 	}
 	if specsUpdated.Valid {
 		repo.Layers.Specs.UpdatedAt = specsUpdated.Time
@@ -566,6 +733,9 @@ func splitPgArray(s string) []string {
 	inQuote := false
 	for i := 0; i < len(s); i++ {
 		switch {
+		case s[i] == '\\' && inQuote && i+1 < len(s):
+			current = append(current, s[i], s[i+1])
+			i++
 		case s[i] == '"':
 			inQuote = !inQuote
 			current = append(current, s[i])
@@ -584,7 +754,9 @@ func splitPgArray(s string) []string {
 
 func trimQuotes(s string) string {
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return s[1 : len(s)-1]
+		s = s[1 : len(s)-1]
+		s = strings.ReplaceAll(s, `\\`, `\`)
+		s = strings.ReplaceAll(s, `\"`, `"`)
 	}
 	return s
 }

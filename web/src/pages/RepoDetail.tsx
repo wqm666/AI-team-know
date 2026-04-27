@@ -9,8 +9,9 @@ import {
   PlusOutlined, DeleteOutlined, DownOutlined, UpOutlined,
 } from '@ant-design/icons';
 import Markdown from 'react-markdown';
-import { getRepo, updateRepoLayers, deleteKnowledgeItem } from '../api/client';
+import { getRepo, updateRepoLayers, deleteKnowledgeItem, updateRepoDomain, listDomains } from '../api/client';
 import type { Repo, KnowledgeItem, Pattern, Spec, Layers } from '../types';
+import { MAX_CONTENT_LENGTH } from '../constants';
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -22,6 +23,9 @@ export default function RepoDetail() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [activeTab, setActiveTab] = useState('rules');
+  const [domainEditing, setDomainEditing] = useState(false);
+  const [domainValue, setDomainValue] = useState('');
+  const [domainOptions, setDomainOptions] = useState<string[]>([]);
 
   const repoURL = decodeURIComponent(repoId || '');
 
@@ -30,7 +34,8 @@ export default function RepoDetail() {
     try {
       const data = await getRepo(repoURL);
       setRepo(data);
-    } catch {
+    } catch (e) {
+      console.error('fetchRepo failed:', e);
       message.error('加载仓库失败');
     } finally {
       setLoading(false);
@@ -39,13 +44,31 @@ export default function RepoDetail() {
 
   useEffect(() => { fetchRepo(); }, [fetchRepo]);
 
+  useEffect(() => {
+    listDomains().then(d => setDomainOptions(d || [])).catch(() => {});
+  }, []);
+
+  const handleDomainSave = async () => {
+    try {
+      await updateRepoDomain(repoURL, domainValue);
+      message.success('业务域已更新');
+      setDomainEditing(false);
+      await fetchRepo();
+    } catch (e: any) {
+      const detail = e?.response?.data?.error || e?.message || '';
+      console.error('updateRepoDomain failed:', e);
+      message.error('更新业务域失败' + (detail ? ': ' + detail : ''));
+    }
+  };
+
   const saveLayers = async (partialLayers: Partial<Layers>, mode: 'full' | 'merge' = 'full') => {
     setSaving(true);
     try {
       await updateRepoLayers(repoURL, partialLayers as Layers, mode);
       message.success('保存成功');
       await fetchRepo();
-    } catch {
+    } catch (e) {
+      console.error('saveLayers failed:', e);
       message.error('保存失败');
     } finally {
       setSaving(false);
@@ -70,7 +93,30 @@ export default function RepoDetail() {
         title={
           <Space>
             <span style={{ fontSize: 18, fontWeight: 'bold' }}>{repo.name}</span>
-            {repo.domain && <Tag color="blue">{repo.domain}</Tag>}
+            {domainEditing ? (
+              <Space size={4}>
+                <Select
+                  style={{ width: 160 }}
+                  size="small"
+                  allowClear
+                  showSearch
+                  placeholder="选择或输入业务域"
+                  value={domainValue || undefined}
+                  onChange={(v) => setDomainValue(v || '')}
+                  options={domainOptions.map(d => ({ label: d, value: d }))}
+                />
+                <Button size="small" type="primary" onClick={handleDomainSave}>保存</Button>
+                <Button size="small" onClick={() => setDomainEditing(false)}>取消</Button>
+              </Space>
+            ) : (
+              <Tag
+                color={repo.domain ? 'blue' : 'default'}
+                style={{ cursor: 'pointer' }}
+                onClick={() => { setDomainValue(repo.domain || ''); setDomainEditing(true); }}
+              >
+                {repo.domain || '未设置业务域'} <EditOutlined />
+              </Tag>
+            )}
           </Space>
         }
         extra={<Text type="secondary" style={{ fontSize: 12 }}>{repo.url}</Text>}
@@ -148,7 +194,7 @@ function RulesEditor({ content, saving, onSave }: {
           rows={20} style={{ fontFamily: 'monospace', fontSize: 13 }} />
       ) : (
         <Card size="small" style={{ background: '#fafafa', padding: '4px 8px', fontSize: 13, lineHeight: 1.8 }}>
-          {content ? <Markdown>{content}</Markdown> : <Text type="secondary">暂无内容</Text>}
+          {content ? <Markdown skipHtml>{content}</Markdown> : <Text type="secondary">暂无内容</Text>}
         </Card>
       )}
     </div>
@@ -323,7 +369,7 @@ function KnowledgeItemCard({ item, onEdit, onDelete }: {
             fontSize: 13,
             lineHeight: 1.8,
           }}>
-            <Markdown>{item.content}</Markdown>
+            <Markdown skipHtml>{item.content}</Markdown>
             {!expanded && isLong && (
               <div style={{
                 position: 'absolute', bottom: 0, left: 0, right: 0, height: 40,
@@ -416,7 +462,8 @@ function KnowledgeEditor({ items, saving, repoURL, onSave, onRefresh }: {
       await deleteKnowledgeItem(repoURL, item.id);
       message.success('删除成功');
       onRefresh();
-    } catch {
+    } catch (e) {
+      console.error('deleteKnowledgeItem failed:', e);
       message.error('删除失败');
     }
   };
@@ -487,13 +534,15 @@ function KnowledgeEditor({ items, saving, repoURL, onSave, onRefresh }: {
               { label: 'Pitfall（踩坑）', value: 'pitfall' },
               { label: 'Decision（决策）', value: 'decision' },
               { label: 'FAQ（常见问题）', value: 'faq' },
+              { label: 'Pattern（代码模式）', value: 'pattern' },
+              { label: 'Spec（接口规范）', value: 'spec' },
             ]} />
           </Form.Item>
           <Form.Item name="title" label="标题" rules={[{ required: true, message: '请输入标题' }]}>
             <Input placeholder="ngx.sleep 在 init_by_lua 阶段不可用" />
           </Form.Item>
           <Form.Item name="content" label="内容 (Markdown)" rules={[{ required: true, message: '请输入内容' }]}>
-            <TextArea rows={10} style={{ fontFamily: 'monospace', fontSize: 13 }} placeholder="支持 Markdown 格式..." />
+            <TextArea rows={10} maxLength={MAX_CONTENT_LENGTH} showCount style={{ fontFamily: 'monospace', fontSize: 13 }} placeholder="支持 Markdown 格式..." />
           </Form.Item>
           <Form.Item name="tags" label="标签（逗号分隔）">
             <Input placeholder="openresty, ngx-phase, lua" />
@@ -585,7 +634,7 @@ function SpecsEditor({ items, saving, onSave }: {
                   fontSize: 13, maxHeight: 200, lineHeight: 1.8,
                   overflow: 'auto', background: '#fafafa', padding: 12, borderRadius: 4,
                 }}>
-                  <Markdown>{item.content}</Markdown>
+                  <Markdown skipHtml>{item.content}</Markdown>
                 </div>
               }
             />
@@ -603,7 +652,7 @@ function SpecsEditor({ items, saving, onSave }: {
             <Input placeholder="支付回调接口" />
           </Form.Item>
           <Form.Item name="content" label="内容 (Markdown)" rules={[{ required: true, message: '请输入内容' }]}>
-            <TextArea rows={15} style={{ fontFamily: 'monospace', fontSize: 12 }}
+            <TextArea rows={15} maxLength={MAX_CONTENT_LENGTH} showCount style={{ fontFamily: 'monospace', fontSize: 12 }}
               placeholder="## 需求&#10;...&#10;&#10;## 技术方案&#10;..." />
           </Form.Item>
           <Form.Item name="status" label="状态">

@@ -5,9 +5,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wqm666/AI-team-know/internal/logger"
-	"github.com/wqm666/AI-team-know/internal/model"
+	"github.com/team/team-know/internal/logger"
+	"github.com/team/team-know/internal/model"
 )
+
+const defaultRetrieverTimeout = 30 * time.Second
 
 type Orchestrator struct {
 	retrievers []Retriever
@@ -19,11 +21,11 @@ func NewOrchestrator(retrievers []Retriever, merger ResultMerger) *Orchestrator 
 	return &Orchestrator{
 		retrievers: retrievers,
 		merger:     merger,
-		timeout:    30 * time.Second,
+		timeout:    defaultRetrieverTimeout,
 	}
 }
 
-func (o *Orchestrator) Search(query model.SearchQuery) (*model.SearchResult, error) {
+func (o *Orchestrator) Search(ctx context.Context, query model.SearchQuery) (*model.SearchResult, error) {
 	var (
 		allHits  []model.SearchHit
 		warnings []string
@@ -31,7 +33,7 @@ func (o *Orchestrator) Search(query model.SearchQuery) (*model.SearchResult, err
 		wg       sync.WaitGroup
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
+	ctx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
 
 	for _, r := range o.retrievers {
@@ -42,26 +44,28 @@ func (o *Orchestrator) Search(query model.SearchQuery) (*model.SearchResult, err
 		go func(ret Retriever) {
 			defer wg.Done()
 
-			done := make(chan struct{})
-			var hits []model.SearchHit
-			var err error
+			type result struct {
+				hits []model.SearchHit
+				err  error
+			}
+			ch := make(chan result, 1)
 
 			go func() {
-				hits, err = ret.Search(query)
-				close(done)
+				hits, err := ret.Search(query)
+				ch <- result{hits, err}
 			}()
 
 			select {
-			case <-done:
-				if err != nil {
-					logger.Warn("orchestrator", "retriever error", "retriever", ret.Name(), "err", err)
+			case res := <-ch:
+				if res.err != nil {
+					logger.Warn("orchestrator", "retriever error", "retriever", ret.Name(), "err", res.err)
 					mu.Lock()
-					warnings = append(warnings, ret.Name()+": "+err.Error())
+					warnings = append(warnings, ret.Name()+": "+res.err.Error())
 					mu.Unlock()
 					return
 				}
 				mu.Lock()
-				allHits = append(allHits, hits...)
+				allHits = append(allHits, res.hits...)
 				mu.Unlock()
 			case <-ctx.Done():
 				logger.Warn("orchestrator", "retriever timed out", "retriever", ret.Name(), "timeout", o.timeout)

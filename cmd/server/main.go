@@ -1,23 +1,28 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/mark3labs/mcp-go/server"
-	"github.com/wqm666/AI-team-know/internal/api"
-	"github.com/wqm666/AI-team-know/internal/config"
-	"github.com/wqm666/AI-team-know/internal/logger"
-	mcphandler "github.com/wqm666/AI-team-know/internal/mcp"
-	"github.com/wqm666/AI-team-know/internal/retriever"
-	"github.com/wqm666/AI-team-know/internal/retriever/embedder"
-	"github.com/wqm666/AI-team-know/internal/service"
-	"github.com/wqm666/AI-team-know/internal/store"
-	"github.com/wqm666/AI-team-know/internal/store/filestore"
-	"github.com/wqm666/AI-team-know/internal/store/pgstore"
+	"github.com/team/team-know/internal/api"
+	"github.com/team/team-know/internal/config"
+	"github.com/team/team-know/internal/logger"
+	mcphandler "github.com/team/team-know/internal/mcp"
+	"github.com/team/team-know/internal/mcpstats"
+	"github.com/team/team-know/internal/retriever"
+	"github.com/team/team-know/internal/retriever/embedder"
+	"github.com/team/team-know/internal/service"
+	"github.com/team/team-know/internal/store"
+	"github.com/team/team-know/internal/store/filestore"
+	"github.com/team/team-know/internal/store/pgstore"
 )
 
 func main() {
@@ -29,7 +34,11 @@ func main() {
 
 	switch cfg.Store.Type {
 	case "postgres", "pg":
-		pg, err := pgstore.New(cfg.Store.DSN)
+		pg, err := pgstore.New(cfg.Store.DSN, pgstore.Options{
+			EmbeddingDimensions: embeddingDimensions(cfg),
+			MaxOpenConns:        cfg.Store.MaxOpenConns,
+			MaxIdleConns:        cfg.Store.MaxIdleConns,
+		})
 		if err != nil {
 			logger.Fatalf("main", "Failed to initialize PgStore: %v", err)
 		}
@@ -41,19 +50,34 @@ func main() {
 			pg.SetEmbedder(emb)
 			logger.Info("main", "embedder enabled, auto-generating embeddings on save")
 			go func() {
-				if err := pg.UpdateEmbeddings(); err != nil {
-					logger.Warn("main", "backfill embeddings error", "err", err)
+				const embeddingBackfillTimeout = 10 * time.Minute
+				ctx, cancel := context.WithTimeout(context.Background(), embeddingBackfillTimeout)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- pg.UpdateEmbeddings() }()
+				select {
+				case err := <-done:
+					if err != nil {
+						logger.Warn("main", "backfill embeddings error", "err", err)
+					} else {
+						logger.Info("main", "backfill embeddings complete")
+					}
+				case <-ctx.Done():
+					logger.Warn("main", "backfill embeddings timed out after 10 minutes")
 				}
 			}()
 		}
 
-	default:
+	case "file", "":
 		fs, err := filestore.New(cfg.Store.Path)
 		if err != nil {
 			logger.Fatalf("main", "Failed to initialize FileStore: %v", err)
 		}
 		st = fs
 		logger.Info("main", "store initialized", "type", "file", "path", cfg.Store.Path)
+
+	default:
+		logger.Fatalf("main", "unknown store type: %s (supported: file, postgres)", cfg.Store.Type)
 	}
 
 	var retrievers []retriever.Retriever
@@ -88,10 +112,12 @@ func main() {
 	formatter := &service.DefaultFormatter{}
 	svc := service.New(st, orch, formatter)
 
-	mcpServer := mcphandler.NewMCPServer(svc)
+	stats := mcpstats.NewCollector(100000)
+
+	mcpServer := mcphandler.NewMCPServer(svc, stats)
 	httpMCP := server.NewStreamableHTTPServer(mcpServer)
 
-	apiRouter := api.NewRouter(svc)
+	apiRouter := api.NewRouter(svc, stats)
 
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", httpMCP)
@@ -107,10 +133,18 @@ func main() {
 	addr := cfg.Server.Addr
 	logger.Info("main", "server starting",
 		"addr", addr,
-		"mcp", "http://localhost"+addr+"/mcp",
-		"api", "http://localhost"+addr+"/api/",
+		"mcp", addr+"/mcp",
+		"api", addr+"/api/",
 	)
-	if err := http.ListenAndServe(addr, cors(mux)); err != nil {
+	var handler http.Handler = mux
+	handler = cors(handler, cfg.Server.CORSOrigins)
+	if cfg.Server.APIKey != "" {
+		handler = apiKeyAuth(handler, cfg.Server.APIKey)
+	}
+	if cfg.Server.RateLimit > 0 {
+		handler = rateLimit(handler, cfg.Server.RateLimit)
+	}
+	if err := http.ListenAndServe(addr, handler); err != nil {
 		logger.Fatalf("main", "server error: %v", err)
 	}
 }
@@ -143,11 +177,28 @@ func buildEmbedder(cfg config.Config) retriever.Embedder {
 	return nil
 }
 
-func cors(next http.Handler) http.Handler {
+func embeddingDimensions(cfg config.Config) int {
+	for _, rc := range cfg.Retrievers {
+		if rc.Type == "vector" && rc.Enabled && rc.Embedder.Dimensions > 0 {
+			return rc.Embedder.Dimensions
+		}
+	}
+	return 0
+}
+
+func cors(next http.Handler, allowedOrigins []string) http.Handler {
+	allowed := make(map[string]bool, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		allowed[o] = true
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		origin := r.Header.Get("Origin")
+		if origin != "" && allowed[origin] {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Mcp-Session-Id")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -164,12 +215,89 @@ func loadConfig() config.Config {
 		return cfg
 	}
 
-	// Expand environment variables in config
-	data = []byte(os.ExpandEnv(string(data)))
-
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		logger.Fatalf("main", "failed to parse config.json: %v", err)
 	}
+
+	// Expand env vars only in fields that commonly reference secrets.
+	cfg.Store.DSN = os.ExpandEnv(cfg.Store.DSN)
+	cfg.Server.APIKey = os.ExpandEnv(cfg.Server.APIKey)
+	for i := range cfg.Retrievers {
+		cfg.Retrievers[i].APIKey = os.ExpandEnv(cfg.Retrievers[i].APIKey)
+		cfg.Retrievers[i].Embedder.APIKey = os.ExpandEnv(cfg.Retrievers[i].Embedder.APIKey)
+		cfg.Retrievers[i].Embedder.Endpoint = os.ExpandEnv(cfg.Retrievers[i].Embedder.Endpoint)
+	}
+
 	logger.Info("main", "config loaded from config.json")
 	return cfg
+}
+
+func apiKeyAuth(next http.Handler, key string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "Bearer ") || strings.TrimPrefix(auth, "Bearer ") != key {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+const burstMultiplier = 10
+
+func rateLimit(next http.Handler, perSecond int) http.Handler {
+	type visitor struct {
+		tokens   int
+		lastSeen time.Time
+	}
+	var (
+		mu       sync.Mutex
+		visitors = make(map[string]*visitor)
+	)
+
+	ticker := time.NewTicker(time.Minute)
+	go func() {
+		for range ticker.C {
+			mu.Lock()
+			for ip, v := range visitors {
+				if time.Since(v.lastSeen) > 3*time.Minute {
+					delete(visitors, ip)
+				}
+			}
+			mu.Unlock()
+		}
+	}()
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip := r.RemoteAddr
+		if i := strings.LastIndex(ip, ":"); i != -1 {
+			ip = ip[:i]
+		}
+
+		mu.Lock()
+		v, ok := visitors[ip]
+		if !ok {
+			v = &visitor{tokens: perSecond}
+			visitors[ip] = v
+		}
+		elapsed := time.Since(v.lastSeen).Seconds()
+		v.lastSeen = time.Now()
+		v.tokens += int(elapsed * float64(perSecond))
+		if v.tokens > perSecond*burstMultiplier {
+			v.tokens = perSecond * 10
+		}
+		if v.tokens <= 0 {
+			mu.Unlock()
+			http.Error(w, `{"error":"rate limit exceeded"}`, http.StatusTooManyRequests)
+			return
+		}
+		v.tokens--
+		mu.Unlock()
+
+		next.ServeHTTP(w, r)
+	})
 }

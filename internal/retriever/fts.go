@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/wqm666/AI-team-know/internal/logger"
-	"github.com/wqm666/AI-team-know/internal/model"
+	"github.com/team/team-know/internal/logger"
+	"github.com/team/team-know/internal/model"
 )
 
 type FTSRetriever struct {
@@ -30,51 +30,23 @@ func (r *FTSRetriever) Search(query model.SearchQuery) ([]model.SearchHit, error
 
 	limit := query.Limit
 	if limit <= 0 {
-		limit = 10
+		limit = DefaultSearchLimit
 	}
 
 	// Use plainto_tsquery to safely handle user input (prevents SQL injection via tsquery operators)
-	sqlStr := `
+	baseSql := `
 		SELECT id, repo_url, domain, scope, type, title, content, tags, status,
 		       ts_rank(to_tsvector('simple', title || ' ' || content), plainto_tsquery('simple', $1)) AS score
 		FROM knowledge
 		WHERE to_tsvector('simple', title || ' ' || content) @@ plainto_tsquery('simple', $1)
+		  AND status = 'approved'
 	`
-	args := []any{query.Text}
-	argIdx := 2
+	b := newSQLBuilder(baseSql, []any{query.Text}, 2)
+	b.appendScopeFilter(query)
+	b.appendOrderLimit("score DESC")
+	b.addArg(limit)
 
-	if query.Type != "" {
-		sqlStr += ` AND type = $` + itoa(argIdx)
-		args = append(args, query.Type)
-		argIdx++
-	}
-
-	switch query.Scope {
-	case "repo":
-		sqlStr += ` AND repo_url = $` + itoa(argIdx) + ` AND scope = 'repo'`
-		args = append(args, query.RepoURL)
-		argIdx++
-	case "domain":
-		sqlStr += ` AND scope = 'domain'`
-		if query.RepoURL != "" {
-			sqlStr += ` AND domain = (SELECT domain FROM repos WHERE url = $` + itoa(argIdx) + `)`
-			args = append(args, query.RepoURL)
-			argIdx++
-		}
-	case "global":
-		sqlStr += ` AND scope = 'global'`
-	default:
-		if query.RepoURL != "" {
-			sqlStr += ` AND (repo_url = $` + itoa(argIdx) + ` OR scope = 'domain' OR scope = 'global')`
-			args = append(args, query.RepoURL)
-			argIdx++
-		}
-	}
-
-	sqlStr += ` ORDER BY score DESC LIMIT $` + itoa(argIdx)
-	args = append(args, limit)
-
-	rows, err := r.db.Query(sqlStr, args...)
+	rows, err := r.db.Query(b.sql, b.args...)
 	if err != nil {
 		logger.Warn("fts", "query failed", "err", err, "query", query.Text)
 		return nil, fmt.Errorf("fts query: %w", err)
@@ -109,6 +81,9 @@ func (r *FTSRetriever) Search(query model.SearchQuery) ([]model.SearchHit, error
 			Retriever: "fts",
 		})
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("fts iterate: %w", err)
+	}
 
 	logger.Debug("fts", "search complete", "query", query.Text, "hits", len(hits))
 	return hits, nil
@@ -124,10 +99,6 @@ func normalizeRank(rank float64) float64 {
 	return rank
 }
 
-func itoa(i int) string {
-	return fmt.Sprintf("%d", i)
-}
-
 func parsePgTags(data []byte) []string {
 	s := string(data)
 	if s == "" || s == "{}" {
@@ -138,11 +109,45 @@ func parsePgTags(data []byte) []string {
 		return nil
 	}
 	var tags []string
-	for _, t := range strings.Split(s, ",") {
-		t = strings.Trim(t, `" `)
-		if t != "" {
-			tags = append(tags, t)
+	for _, part := range splitPgArrayElements(s) {
+		part = trimPgQuotes(part)
+		if part != "" {
+			tags = append(tags, part)
 		}
 	}
 	return tags
+}
+
+func splitPgArrayElements(s string) []string {
+	var parts []string
+	var current []byte
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '\\' && inQuote && i+1 < len(s):
+			current = append(current, s[i], s[i+1])
+			i++
+		case s[i] == '"':
+			inQuote = !inQuote
+			current = append(current, s[i])
+		case s[i] == ',' && !inQuote:
+			parts = append(parts, string(current))
+			current = current[:0]
+		default:
+			current = append(current, s[i])
+		}
+	}
+	if len(current) > 0 {
+		parts = append(parts, string(current))
+	}
+	return parts
+}
+
+func trimPgQuotes(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+		s = strings.ReplaceAll(s, `\\`, `\`)
+		s = strings.ReplaceAll(s, `\"`, `"`)
+	}
+	return s
 }

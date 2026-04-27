@@ -1,14 +1,15 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
 
-	"github.com/wqm666/AI-team-know/internal/logger"
-	"github.com/wqm666/AI-team-know/internal/model"
-	"github.com/wqm666/AI-team-know/internal/retriever"
-	"github.com/wqm666/AI-team-know/internal/store"
+	"github.com/team/team-know/internal/logger"
+	"github.com/team/team-know/internal/model"
+	"github.com/team/team-know/internal/retriever"
+	"github.com/team/team-know/internal/store"
 )
 
 type Service struct {
@@ -128,9 +129,14 @@ func (s *Service) FormatOutput(layers *model.Layers, formats []string) map[strin
 
 // --- Search ---
 
-func (s *Service) Search(repoURL, query, kType string, limit int) (*model.SearchResult, error) {
+const maxSearchLimit = 100
+
+func (s *Service) Search(ctx context.Context, repoURL, query, kType string, limit int) (*model.SearchResult, error) {
 	if limit <= 0 {
-		limit = 5
+		limit = retriever.DefaultSearchLimit
+	}
+	if limit > maxSearchLimit {
+		limit = maxSearchLimit
 	}
 
 	if query == "" {
@@ -139,7 +145,7 @@ func (s *Service) Search(repoURL, query, kType string, limit int) (*model.Search
 			Type:    kType,
 			Limit:   limit,
 		}
-		result, err := s.orchestrator.Search(q)
+		result, err := s.orchestrator.Search(ctx, q)
 		if err != nil {
 			return nil, err
 		}
@@ -154,7 +160,7 @@ func (s *Service) Search(repoURL, query, kType string, limit int) (*model.Search
 		Scope:   "repo",
 		Limit:   limit,
 	}
-	result, err := s.orchestrator.Search(q)
+	result, err := s.orchestrator.Search(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -173,9 +179,11 @@ func (s *Service) Search(repoURL, query, kType string, limit int) (*model.Search
 			Scope:   "domain",
 			Limit:   limit - len(result.Items),
 		}
-		domainResult, err := s.orchestrator.Search(q2)
+		domainResult, err := s.orchestrator.Search(ctx, q2)
 		if err == nil {
 			result.Items = append(result.Items, domainResult.Items...)
+		} else {
+			logger.Warn("service", "domain search failed", "query", query, "err", err)
 		}
 		if len(result.Items) >= limit {
 			s.trackHitsAsync(result.Items)
@@ -191,9 +199,11 @@ func (s *Service) Search(repoURL, query, kType string, limit int) (*model.Search
 		Scope:   "global",
 		Limit:   limit - len(result.Items),
 	}
-	globalResult, err := s.orchestrator.Search(q3)
+	globalResult, err := s.orchestrator.Search(ctx, q3)
 	if err == nil {
 		result.Items = append(result.Items, globalResult.Items...)
+	} else {
+		logger.Warn("service", "global search failed", "query", query, "err", err)
 	}
 
 	if len(result.Items) > limit {
@@ -248,8 +258,53 @@ func (s *Service) MarkKnowledgeUseful(itemID string) {
 	logger.Debug("service", "knowledge marked useful", "id", itemID)
 }
 
+// --- Review workflow ---
+
+func (s *Service) ListKnowledgeByStatus(status string, limit, offset int) ([]model.KnowledgeItem, int, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	return s.store.ListKnowledgeByStatus(status, limit, offset)
+}
+
+func (s *Service) ApproveKnowledge(itemID, reviewedBy string) error {
+	logger.Info("service", "approving knowledge", "id", itemID, "by", reviewedBy)
+	return s.store.UpdateKnowledgeStatus(itemID, "approved", reviewedBy)
+}
+
+func (s *Service) RejectKnowledge(itemID, reviewedBy string) error {
+	logger.Info("service", "rejecting knowledge", "id", itemID, "by", reviewedBy)
+	return s.store.UpdateKnowledgeStatus(itemID, "rejected", reviewedBy)
+}
+
+func (s *Service) RevokeKnowledge(itemID, reviewedBy string) error {
+	logger.Info("service", "revoking knowledge to pending", "id", itemID, "by", reviewedBy)
+	return s.store.UpdateKnowledgeStatus(itemID, "auto", reviewedBy)
+}
+
+func (s *Service) DeleteKnowledgeByID(itemID string) error {
+	logger.Info("service", "deleting knowledge by id", "id", itemID)
+	return s.store.DeleteKnowledgeItemByID(itemID)
+}
+
+func (s *Service) EditAndApproveKnowledge(item *model.KnowledgeItem, reviewedBy string) error {
+	item.Status = "approved"
+	logger.Info("service", "editing and approving knowledge", "id", item.ID, "by", reviewedBy)
+	return s.store.UpdateKnowledgeItem(item)
+}
+
+func (s *Service) UpdateRepoDomain(repoURL, domain string) error {
+	logger.Info("service", "updating repo domain", "repo", repoURL, "domain", domain)
+	return s.store.UpdateRepoDomain(repoURL, domain)
+}
+
 func (s *Service) ListDomains() ([]string, error) {
 	return s.store.ListDomains()
+}
+
+func (s *Service) CreateDomain(domain string) error {
+	logger.Info("service", "creating domain", "domain", domain)
+	return s.store.CreateDomain(domain)
 }
 
 func (s *Service) GetGlobal() (*model.Layers, error) {
