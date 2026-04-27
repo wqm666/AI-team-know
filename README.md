@@ -1,149 +1,283 @@
-# Team-Know
+<p align="center">
+  <img src="https://img.shields.io/badge/Go-1.23+-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go">
+  <img src="https://img.shields.io/badge/PostgreSQL-16+pgvector-4169E1?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL">
+  <img src="https://img.shields.io/badge/MCP-StreamableHTTP-8A2BE2?style=for-the-badge" alt="MCP">
+  <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License">
+  <a href="https://github.com/wqm666/AI-team-know/stargazers"><img src="https://img.shields.io/github/stars/wqm666/AI-team-know?style=for-the-badge" alt="Stars"></a>
+</p>
 
-团队知识库系统 —— AI 驱动的知识沉淀、管理与召回平台。
+<h1 align="center">Team-Know</h1>
 
-让 AI 编码工具（Cursor / Claude Code 等）接入团队共享知识，实现"A 踩的坑，B 不再踩"。
+<p align="center">
+  <strong>Build Your AI-Powered Team Brain — Capture Every Lesson Learned, Never Reinvent the Wheel</strong>
+</p>
 
-## 架构
+<p align="center">
+  <a href="README_zh.md">中文文档</a> · <a href="https://github.com/wqm666/AI-team-know/issues">Report Bug</a> · <a href="https://github.com/wqm666/AI-team-know/issues">Request Feature</a>
+</p>
 
-```
-┌────────────────────────────────────┐
-│  AI 工具（Cursor / Claude Code）    │
-│          ↕ MCP 协议                │
-└──────────────┬─────────────────────┘
-               │
-┌──────────────▼─────────────────────┐
-│          Nginx (:9200)             │
-│  /web → 前端  /api → 后端  /mcp → MCP │
-└──┬──────────┬──────────────────────┘
-   │          │
-   ▼          ▼
-前端 (React)  后端 (Go)
-              │
-         ┌────┼────┐
-         ▼    ▼    ▼
-      Keyword FTS  Vector    ← 三种检索并行
-         │    │    │
-         └────┼────┘
-              ▼
-     PostgreSQL + pgvector
-```
+---
 
-## 四层物料体系
+## The Problem
 
-| 层 | 内容 | 加载方式 | 说明 |
-|----|------|---------|------|
-| 开发规范 (rules) | 编码规范、命名约定、禁止事项 | 静态注入 | AI 必须遵守的底线 |
-| 代码模式 (patterns) | 可复制的模板代码 | 静态注入 | AI 照着抄，不从零写 |
-| 领域知识 (knowledge) | 踩坑经验、技术决策、FAQ | 动态检索 | AI 编码时按需查询 |
-| 任务规格 (specs) | 历史技术方案 | 按需读取 | 修改模块前了解历史决策 |
+AI coding tools are getting incredibly powerful. Yet most teams still haven't achieved the transformative productivity leap they expected.
 
-## MCP 工具
+The bottleneck isn't whether AI can write good code — **it's whether you can feed AI the right context.** When tasks are complex and require domain knowledge, team conventions, and historical decisions, the system's ceiling depends on how well humans can express all of that to AI. That's unstable and inefficient.
 
-| 工具 | 用途 | 触发方式 |
-|------|------|---------|
-| `know_init` | 首次接入仓库 | 手动 / skill: team-know-manage |
-| `know_update` | 基于 git diff 增量更新 | 手动 / skill: team-know-manage |
-| `know_upload` | 上传物料到服务端 | 手动 / skill: team-know-manage |
-| `know_pull` | 拉取最新物料到本地 | 手动 / skill: team-know-manage |
-| `know_search` | 检索领域知识 | **自动** / skill: team-know-search |
-| `know_learn` | 自动沉淀编码经验 | **自动** / skill: team-know-learn |
-| `know_feedback` | 标记知识有用 | 自动（搜索结果被采纳后） |
-| `know_analyze_session` | 会话结束批量提取 | 手动 / skill: team-know-session |
+**The root cause: expert knowledge isn't being systematically captured, structured, and reused.**
 
-## Skill 体系
+Traditional documentation expects humans to organize knowledge manually. But the most valuable knowledge — the kind that comes from debugging at 2 AM, from that war room incident, from a senior engineer's instinct — is **implicit and unstructured**. It doesn't fit neatly into wikis.
 
-Skill 是 Claude Code 的触发式指令，解决 MCP 工具"有但 AI 不主动调用"的问题。通过 skill 引导 AI 在正确时机调用正确的 MCP 工具。
+## The Vision: Your Team's Shared Brain
 
-| Skill | 功能 | 触发方式 | 对应 MCP 工具 |
-|-------|------|---------|--------------|
-| `team-know-search` | 搜索团队知识 | **主动**：写代码前/遇到报错/技术决策时自动触发 | `know_search` + `know_feedback` |
-| `team-know-learn` | 保存编码经验 | **主动**：检测到踩坑/决策/约定时自动触发 | `know_learn` |
-| `team-know-manage` | 管理知识库 | 手动："初始化知识库"/"拉取规范"/"上传知识" | `know_init` + `know_pull` + `know_upload` + `know_update` |
-| `team-know-session` | 会话结束提取 | 手动："总结会话"/"提取知识" | `know_analyze_session` |
+**Team-Know** is a self-hosted team knowledge base that connects AI coding tools (Cursor, Claude Code, etc.) to your team's collective knowledge via the [MCP protocol](https://modelcontextprotocol.io/).
 
-### 安装 Skill
+It's not another documentation system. It's **your team's AI-native brain** —
 
-将 `skills/` 目录下的 skill 复制到 Claude Code 的 skill 目录：
+- **Before coding**: AI automatically pulls team standards and known pitfalls
+- **During coding**: AI queries domain knowledge and code patterns on demand
+- **After coding**: AI captures lessons learned and technical decisions automatically
 
-```bash
-# 复制到用户级 skill 目录
-cp -r skills/team-know-* ~/.claude/skills/
-```
+> When AI becomes the biggest "new hire" on every team, all tacit knowledge must become explicit assets.
+> AI can only consume knowledge that's been externalized — what's in your head but not written down is invisible to AI.
 
-或在 Claude Code 中通过项目配置引用。
-
-### 知识审核流程
-
-系统采用**类 Git 主分支保护模型**，确保知识正确性：
+## Real-World Impact: From 30 Minutes to 1 Minute
 
 ```
-AI 自动保存 (know_learn / know_analyze_session)
-    ↓  status = "auto"（待审核）
-知识库存储（不可搜索）
-    ↓  人工在 Web 端审核（/web/review）
-通过 → status = "approved" → 对团队搜索可见
-拒绝 → status = "rejected" → 不可搜索
-撤回 → status = "auto"     → 重新审核
+Step 1: Engineer A hits a bug and fixes it
+   └── A spent 30 min in Cursor debugging a tsconfig issue
+
+Step 2: The system captures the lesson automatically
+   └── After the session, the system detects a "debugging session" (multiple iterations, error messages)
+   └── LLM extracts the key insight and saves it to the team knowledge base
+
+Step 3: Two weeks later, Engineer B benefits instantly
+   └── B encounters the same issue
+   └── AI retrieves the experience from the knowledge base via know_search
+   └── Not only shows the fix, but adapts it to B's specific configuration
+
+Result: A spent 30 minutes. B spent 1 minute.
 ```
 
-只有 `approved` 状态的知识会被 `know_search` 返回，防止错误知识扩散。
+**This is the power of team knowledge sharing.**
 
-## 快速部署
+## Key Features
 
-### 前置条件
+<table>
+<tr>
+<td width="50%">
+
+### 🧱 Four-Layer Knowledge System
+
+Don't make AI write from scratch — make it **copy and adapt**. Four layers, each with a clear role:
+
+- **Rules** — Team coding standards and hard constraints
+- **Patterns** — Copy-paste code skeletons and templates
+- **Knowledge** — Lessons learned, debugging tips, technical decisions
+- **Specs** — Historical technical designs for reference
+
+</td>
+<td width="50%">
+
+### 🏗️ Three-Level Scoping
+
+Knowledge isn't a flat list — it's organized in three levels with automatic inheritance:
+
+- **Global** — Standards shared across all projects
+- **Domain** — Conventions shared within a business domain
+- **Repository** — Project-specific rules and knowledge
+
+When AI pulls knowledge, all three levels merge automatically. Repo-level takes highest priority.
+
+</td>
+</tr>
+<tr>
+<td width="50%">
+
+### 🔍 Triple-Path Retrieval
+
+Keyword matching, full-text search, and vector semantic search run in parallel — results are intelligently merged and deduplicated.
+
+As your knowledge base grows, vector search discovers semantic connections that keywords miss — like linking "page goes blank" to "component render failure."
+
+</td>
+<td width="50%">
+
+### 🤖 Zero-Maintenance Auto-Learning
+
+AI automatically captures knowledge during coding:
+- Coding conventions and preferences
+- Technical decisions and rationale
+- Business patterns and standard implementations
+
+No manual documentation needed. Knowledge flows in naturally from everyday development.
+
+</td>
+</tr>
+</table>
+
+## The Data Flywheel: Gets Smarter Over Time
+
+```
+┌──────────────────────────────────────────────────┐
+│                                                  │
+│   More usage ──→ Richer data ──→ Smarter AI      │
+│      ↑                              │            │
+│      └──────────────────────────────┘            │
+│                                                  │
+│            The "Data Flywheel" Effect            │
+│                                                  │
+└──────────────────────────────────────────────────┘
+```
+
+Every feature delivery enriches the knowledge base:
+
+- Bugs encountered → crystallized into **Knowledge**
+- Good implementations → distilled into **Patterns**
+- Gaps in standards → added to **Rules**
+
+> Models get replaced. Scaffolding gets thrown away. But team knowledge only compounds.
+> **90% copy, 10% write.** That's AI coding's real moat.
+
+## Building a Super Team: Three-Layer Knowledge Architecture
+
+Team-Know is the core layer in a three-tier knowledge system:
+
+| Layer | Name | Content | Goal |
+|-------|------|---------|------|
+| 1 | **Personal Knowledge** | Business knowledge, learning notes, work experience | Build your AI-powered digital twin |
+| 2 | **Team Knowledge** (Team-Know) | Team standards, lessons learned, business conventions | New hires onboard instantly |
+| 3 | **AI Coding Tool Layer** | Code standards, templates, API specs | Consume knowledge, produce consistent output |
+
+```
+Personal Knowledge ──deposit──→ Team Knowledge ──inject──→ AI Tools
+                                     ↑                       │
+                                     └──── Feedback Loop ────┘
+```
+
+> You're not investing in scaffolding — you're investing in knowledge assets.
+> Your team's code patterns, domain knowledge, and dev standards won't become obsolete when models upgrade.
+
+## Architecture
+
+```
+┌────────────────────────────────────────────────────┐
+│         AI Clients (Cursor / Claude Code)           │
+│                    ↕ MCP Protocol                   │
+└─────────────────────┬──────────────────────────────┘
+                      │
+┌─────────────────────▼──────────────────────────────┐
+│               Nginx (:9200)                        │
+│    /web → Frontend   /api → Backend   /mcp → MCP   │
+└──┬────────────────┬────────────────────────────────┘
+   │                │
+   ▼                ▼
+Frontend (React)  Backend (Go)
+                    │
+              ┌─────┼──────┐
+              ▼     ▼      ▼
+           Keyword  FTS  Vector     ← Triple-path parallel retrieval
+              │     │      │
+              └─────┼──────┘
+                    ▼
+           Orchestrator (merge, deduplicate, rank)
+                    │
+                    ▼
+           PostgreSQL + pgvector
+        (Global / Domain / Repo storage)
+```
+
+## MCP Tools
+
+### Read Tools (AI pulls knowledge)
+
+| Tool | Purpose | Returns |
+|------|---------|---------|
+| `know_init` | First-time repo registration | Repo status + four-layer knowledge overview |
+| `know_update` | Incremental update via git diff | Current four-layer knowledge + timestamps |
+| `know_pull` | Pull latest materials to local | Merged standards (three-level inheritance applied) |
+| `know_search` | Search domain knowledge | Knowledge entries + relevance scores + source level + action guidance |
+
+### Write Tools (AI contributes knowledge)
+
+| Tool | Purpose | Returns |
+|------|---------|---------|
+| `know_upload` | Upload materials to server | Update confirmation + new timestamp |
+| `know_learn` | Save coding lessons | Knowledge save confirmation + ID + auto status |
+| `know_feedback` | Mark knowledge as useful | Feedback confirmation (useful_count + 1) |
+| `know_analyze_session` | Extract knowledge at session end | Analysis results + extracted knowledge list |
+
+### Knowledge Review Workflow
+
+The system uses a **Git-like branch protection model** to ensure knowledge quality:
+
+```
+AI auto-saves (know_learn / know_analyze_session)
+    ↓  status = "auto" (pending review)
+Knowledge stored (not searchable)
+    ↓  Human reviews on Web UI (/web/review)
+Approved → status = "approved" → visible to team search
+Rejected → status = "rejected" → not searchable
+Reverted → status = "auto"     → back to review queue
+```
+
+Only `approved` knowledge is returned by `know_search`, preventing bad knowledge from spreading.
+
+## Quick Start
+
+### Prerequisites
 
 - Docker + Docker Compose
 - Git
 
-### 1. 克隆代码
+### 1. Clone
 
 ```bash
 git clone https://github.com/wqm666/AI-team-know.git /opt/team-know
 cd /opt/team-know
 ```
 
-### 2. 创建配置
+### 2. Configure
 
 ```bash
 cp config.json.example config.json
 ```
 
-编辑 `config.json`：
-- 向量检索需要 HuggingFace API Key（免费申请：https://huggingface.co/settings/tokens）
-- 不需要向量检索则把 vector retriever 的 `enabled` 改为 `false`
+Edit `config.json`:
+- Vector search requires a HuggingFace API Key (free: https://huggingface.co/settings/tokens)
+- Don't need vector search? Set vector retriever's `enabled` to `false`
 
-### 3. 启动
+### 3. Launch
 
 ```bash
 docker compose up -d --build
 ```
 
-### 4. 访问
+### 4. Access
 
-| 服务 | 地址 |
-|------|------|
-| Web 管理端 | `http://服务器IP:9200/web` |
-| MCP 端点 | `http://服务器IP:9200/mcp` |
-| API | `http://服务器IP:9200/api/health` |
+| Service | URL |
+|---------|-----|
+| Web Dashboard | `http://YOUR_SERVER_IP:9200/web` |
+| MCP Endpoint | `http://YOUR_SERVER_IP:9200/mcp` |
+| Health Check | `http://YOUR_SERVER_IP:9200/api/health` |
 
-### 5. 后续更新
+### 5. Update
 
 ```bash
 bash deploy.sh
 ```
 
-## AI 工具接入
+## Connect Your AI Tools
 
 ### Cursor
 
-在 `.cursor/mcp.json` 中添加：
+Add to `.cursor/mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "team-know": {
-      "url": "http://服务器IP:9200/mcp"
+      "url": "http://YOUR_SERVER_IP:9200/mcp"
     }
   }
 }
@@ -151,48 +285,65 @@ bash deploy.sh
 
 ### Claude Code
 
-在 `~/.claude/settings.json` 中添加：
+Add to `~/.claude/settings.json`:
 
 ```json
 {
   "mcpServers": {
     "team-know": {
-      "url": "http://服务器IP:9200/mcp"
+      "url": "http://YOUR_SERVER_IP:9200/mcp"
     }
   }
 }
 ```
 
-## 本地开发
+Once connected, your AI assistant can:
+- `know_pull` — Pull team standards before coding
+- `know_search` — Search domain knowledge during coding
+- `know_learn` — Capture lessons learned after coding
 
-### 后端
+## Local Development
+
+### Backend
 
 ```bash
-# 文件模式（无需数据库）
+# File mode (no database required)
 go run ./cmd/server/
-# 默认监听 :8080
+# Listens on :8080 by default
 ```
 
-### 前端
+### Frontend
 
 ```bash
 cd web
 npm install
 npm run dev
-# 默认监听 :5173，API 代理到 localhost:8080
+# Listens on :5173, proxies API to localhost:8080
 ```
 
-## 检索模式
+### With PostgreSQL
 
-系统支持三种检索方式并行运行，通过 Orchestrator 合并结果：
+```bash
+# Start PostgreSQL only
+docker compose up -d postgres
 
-| 检索器 | 依赖 | 能力 | 适用场景 |
-|--------|------|------|---------|
-| Keyword | 无 | 精确关键词匹配 | 始终启用，兜底 |
-| FTS | PostgreSQL | 全文检索、分词模糊匹配 | 知识量 > 200 |
-| Vector | PostgreSQL + pgvector + Embedder | 语义相似度 | 知识量 > 500 |
+# Configure and run backend with PG
+cp config.json.example config.json
+# Edit config.json: set store.type to "postgres" and configure dsn
+go run ./cmd/server/
+```
 
-配置示例（`config.json`）：
+## Retrieval Modes
+
+Three retrievers run in parallel, results merged by the Orchestrator:
+
+| Retriever | Dependency | Capability | Best For |
+|-----------|-----------|------------|----------|
+| Keyword | None | Exact keyword matching | Always-on fallback |
+| FTS | PostgreSQL | Full-text search with tokenization | Knowledge base > 200 entries |
+| Vector | PostgreSQL + pgvector + Embedder | Semantic similarity | Knowledge base > 500 entries |
+
+Configuration example (`config.json`):
 
 ```json
 {
@@ -207,26 +358,82 @@ npm run dev
 }
 ```
 
-## 项目结构
+## Project Structure
 
 ```
 team-know/
-├── cmd/server/main.go           # 启动入口
+├── cmd/server/main.go           # Entry point
 ├── internal/
-│   ├── model/                   # 数据模型
-│   ├── store/                   # 存储层（FileStore / PgStore）
-│   ├── retriever/               # 检索层（Keyword / FTS / Vector + Orchestrator）
-│   ├── service/                 # 业务逻辑（物料合并、格式化输出）
-│   ├── mcp/                     # MCP 接入层（8 个工具）
-│   ├── api/                     # HTTP API（Web 管理端 + 审核接口）
-│   └── config/                  # 配置结构
-├── skills/                      # Claude Code Skill 体系
-│   ├── team-know-search/        # 搜索知识（主动触发）
-│   ├── team-know-learn/         # 保存经验（主动触发）
-│   ├── team-know-manage/        # 管理知识库（init/pull/upload/update）
-│   └── team-know-session/       # 会话结束提取知识
-├── web/                         # React 前端（独立项目）
-├── docker-compose.yml           # 一键部署
-├── deploy.sh                    # 部署脚本
-└── config.json.example          # 配置模板
+│   ├── model/                   # Data models
+│   ├── store/                   # Storage layer (FileStore / PgStore)
+│   ├── retriever/               # Retrieval layer (Keyword / FTS / Vector + Orchestrator)
+│   ├── service/                 # Business logic (material merging, formatted output)
+│   ├── mcp/                     # MCP integration (8 tools)
+│   ├── api/                     # HTTP API (Web dashboard + review endpoints)
+│   ├── config/                  # Configuration
+│   └── logger/                  # Structured logging
+├── skills/                      # Claude Code Skill system
+│   ├── team-know-search/        # Search knowledge (auto-triggered)
+│   ├── team-know-learn/         # Save lessons (auto-triggered)
+│   ├── team-know-manage/        # Manage knowledge base (init/pull/upload/update)
+│   └── team-know-session/       # End-of-session knowledge extraction
+├── web/                         # React frontend (standalone)
+├── docker-compose.yml           # One-command deployment
+├── Dockerfile                   # Backend container
+├── deploy.sh                    # Deployment script
+├── Makefile                     # Dev shortcuts
+└── config.json.example          # Configuration template
 ```
+
+## Roadmap
+
+- [x] Four-layer knowledge system (Rules / Patterns / Knowledge / Specs)
+- [x] Three-level scoping (Global / Domain / Repo) with automatic inheritance
+- [x] Triple-path parallel retrieval (Keyword + FTS + Vector)
+- [x] 8 MCP tools covering read + write operations
+- [x] Auto-learning and experience capture
+- [x] Web management dashboard
+- [x] Docker one-command deployment
+- [ ] Knowledge review workflow (auto → pending → approved)
+- [ ] RAG migration (Embedding + LanceDB)
+- [ ] Knowledge consumption analytics (recall rate, coverage, usefulness)
+- [ ] AI Code Review (diff + rules → review comments)
+- [ ] Historical spec archiving and retrieval
+- [ ] Personal ↔ Team knowledge bridge
+- [ ] Browser extension: one-click knowledge capture
+
+## Contributing
+
+Contributions of all kinds are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+
+1. Fork the repo
+2. Create a feature branch (`git checkout -b feature/amazing-feature`)
+3. Commit your changes (`git commit -m 'feat: add amazing feature'`)
+4. Push the branch (`git push origin feature/amazing-feature`)
+5. Open a Pull Request
+
+## Related Projects
+
+- [AI-personal-knows](https://github.com/wqm666/AI-personal-knows) — AI-native personal knowledge base, build your digital twin
+- [mcp-go](https://github.com/mark3labs/mcp-go) — MCP protocol implementation in Go
+- [pgvector](https://github.com/pgvector/pgvector) — Vector similarity search for PostgreSQL
+
+## Star History
+
+<p align="center">
+  <a href="https://github.com/wqm666/AI-team-know/stargazers">
+    <img src="https://starchart.cc/wqm666/AI-team-know.svg?variant=adaptive" alt="Star History Chart" width="600">
+  </a>
+</p>
+
+## License
+
+[MIT](LICENSE) — free to use, fork, and build upon.
+
+---
+
+<p align="center">
+  <strong>The ceiling of AI coding depends on what you feed it, not how smart it is.</strong>
+  <br />
+  <sub>Team-Know — Make team knowledge the real moat of AI coding.</sub>
+</p>
